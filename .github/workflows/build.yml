@@ -1,0 +1,2192 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Create the app project
+        run: |
+          mkdir -p "$(dirname 'app/build.gradle.kts')"
+          cat > 'app/build.gradle.kts' <<'COVER_EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.example.coverkeys"
+              compileSdk = 35
+
+              defaultConfig {
+                  applicationId = "com.example.coverkeys"
+                  minSdk = 26
+                  targetSdk = 35
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+          COVER_EOF
+          mkdir -p "$(dirname 'app/src/main/AndroidManifest.xml')"
+          cat > 'app/src/main/AndroidManifest.xml' <<'COVER_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.INTERNET" />
+
+              <application
+                  android:allowBackup="true"
+                  android:label="@string/app_name"
+                  android:theme="@style/AppTheme">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:windowSoftInputMode="adjustResize">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".ImeService"
+                      android:exported="true"
+                      android:label="@string/app_name"
+                      android:permission="android.permission.BIND_INPUT_METHOD">
+                      <intent-filter>
+                          <action android:name="android.view.InputMethod" />
+                      </intent-filter>
+                      <meta-data android:name="android.view.im" android:resource="@xml/method" />
+                  </service>
+
+                  <!-- Only needed so Android lets this app read the now-playing cover. -->
+                  <service
+                      android:name=".CoverListener"
+                      android:exported="true"
+                      android:label="@string/app_name"
+                      android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.service.notification.NotificationListenerService" />
+                      </intent-filter>
+                  </service>
+              </application>
+          </manifest>
+          COVER_EOF
+          mkdir -p "$(dirname 'app/src/main/java/com/example/coverkeys/Cfg.kt')"
+          cat > 'app/src/main/java/com/example/coverkeys/Cfg.kt' <<'COVER_EOF'
+          package com.example.coverkeys
+
+          import android.content.Context
+          import android.content.SharedPreferences
+
+          class Cfg(
+              val theme: String,
+              val dim: Int,
+              val height: Int,
+              val numberRow: Boolean,
+              val oneHanded: String,
+              val autocorrect: Boolean,
+              val predict: Boolean,
+              val swipe: Boolean,
+              val autocap: Boolean,
+              val doubleSpace: Boolean,
+              val haptic: Boolean,
+              val sound: Boolean,
+              val toolbar: List<String>,
+          ) {
+              companion object {
+                  const val FILE = "kb_prefs"
+                  val ALL_TOOLS = listOf("emoji", "clip", "paste", "select", "copy", "onehand", "theme", "settings")
+                  val CONFIG_KEYS = setOf(
+                      "theme", "dim", "height", "numberRow", "oneHanded", "autocorrect", "predict", "swipe",
+                      "autocap", "doubleSpace", "haptic", "sound", "toolbar", "dictReset",
+                  )
+
+                  fun sp(c: Context): SharedPreferences =
+                      c.applicationContext.getSharedPreferences(FILE, Context.MODE_PRIVATE)
+
+                  fun load(c: Context): Cfg {
+                      val p = sp(c)
+                      val tb = (p.getString("toolbar", ALL_TOOLS.joinToString(",")) ?: "")
+                          .split(",").filter { it in ALL_TOOLS }
+                      return Cfg(
+                          p.getString("theme", "cover") ?: "cover",
+                          p.getInt("dim", 45),
+                          p.getInt("height", 100),
+                          p.getBoolean("numberRow", false),
+                          p.getString("oneHanded", "off") ?: "off",
+                          p.getBoolean("autocorrect", true),
+                          p.getBoolean("predict", true),
+                          p.getBoolean("swipe", true),
+                          p.getBoolean("autocap", true),
+                          p.getBoolean("doubleSpace", true),
+                          p.getBoolean("haptic", true),
+                          p.getBoolean("sound", false),
+                          tb,
+                      )
+                  }
+              }
+          }
+          COVER_EOF
+          mkdir -p "$(dirname 'app/src/main/java/com/example/coverkeys/Cover.kt')"
+          cat > 'app/src/main/java/com/example/coverkeys/Cover.kt' <<'COVER_EOF'
+          package com.example.coverkeys
+
+          import android.content.ComponentName
+          import android.content.Context
+          import android.graphics.Bitmap
+          import android.graphics.BitmapFactory
+          import android.graphics.Color
+          import android.media.MediaMetadata
+          import android.media.session.MediaController
+          import android.media.session.MediaSessionManager
+          import android.media.session.PlaybackState
+          import android.net.Uri
+          import android.os.Handler
+          import android.os.Looper
+          import android.service.notification.NotificationListenerService
+          import java.io.File
+          import java.io.FileOutputStream
+          import java.net.HttpURLConnection
+          import java.net.URL
+          import java.util.concurrent.CopyOnWriteArraySet
+          import java.util.concurrent.Executors
+          import kotlin.math.max
+
+          class CoverListener : NotificationListenerService() {
+              override fun onListenerConnected() {
+                  super.onListenerConnected()
+                  CoverTracker.start(this)
+              }
+          }
+
+          /** Follows the song playing in Blazify (or any player) and works out the cover and its main colour. */
+          object CoverTracker {
+              fun interface Listener {
+                  fun onCover(bitmap: Bitmap?, accent: Int)
+              }
+
+              var cover: Bitmap? = null
+                  private set
+              var accent: Int = Color.WHITE
+                  private set
+
+              private val listeners = CopyOnWriteArraySet<Listener>()
+              private val main = Handler(Looper.getMainLooper())
+              private val io = Executors.newSingleThreadExecutor()
+              private var app: Context? = null
+              private var started = false
+              private var sessions: List<MediaController> = emptyList()
+              private var key = ""
+
+              private val callback = object : MediaController.Callback() {
+                  override fun onMetadataChanged(metadata: MediaMetadata?) {
+                      refresh()
+                  }
+
+                  override fun onPlaybackStateChanged(state: PlaybackState?) {
+                      refresh()
+                  }
+              }
+              private val sessionListener =
+                  MediaSessionManager.OnActiveSessionsChangedListener { setSessions(it.orEmpty()) }
+
+              fun add(l: Listener) {
+                  listeners.add(l)
+                  l.onCover(cover, accent)
+              }
+
+              fun remove(l: Listener) {
+                  listeners.remove(l)
+              }
+
+              fun start(ctx: Context) {
+                  val a = ctx.applicationContext
+                  app = a
+                  if (cover == null) loadSaved(a)
+                  val mgr = a.getSystemService(MediaSessionManager::class.java) ?: return
+                  val cn = ComponentName(a, CoverListener::class.java)
+                  try {
+                      if (!started) {
+                          mgr.addOnActiveSessionsChangedListener(sessionListener, cn, main)
+                          started = true
+                      }
+                      setSessions(mgr.getActiveSessions(cn))
+                  } catch (e: SecurityException) {
+                      // now-playing access not granted yet
+                  }
+              }
+
+              private fun setSessions(list: List<MediaController>) {
+                  sessions.forEach { runCatching { it.unregisterCallback(callback) } }
+                  sessions = list
+                  sessions.forEach { it.registerCallback(callback, main) }
+                  refresh()
+              }
+
+              private fun refresh() {
+                  val a = app ?: return
+                  val playing = { c: MediaController -> c.playbackState?.state == PlaybackState.STATE_PLAYING }
+                  val blazify = { c: MediaController -> c.packageName.startsWith("com.blazify") }
+                  val c = sessions.firstOrNull { playing(it) && blazify(it) }
+                      ?: sessions.firstOrNull { playing(it) }
+                      ?: sessions.firstOrNull { blazify(it) }
+                      ?: sessions.firstOrNull() ?: return
+                  val md = c.metadata ?: return
+                  val uri = md.getString(MediaMetadata.METADATA_KEY_ALBUM_ART_URI)
+                      ?: md.getString(MediaMetadata.METADATA_KEY_ART_URI)
+                      ?: md.getString(MediaMetadata.METADATA_KEY_DISPLAY_ICON_URI)
+                  val direct = md.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
+                      ?: md.getBitmap(MediaMetadata.METADATA_KEY_ART)
+                      ?: md.getBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON)
+                  val k = "${c.packageName}|${md.getString(MediaMetadata.METADATA_KEY_TITLE)}|$uri|${direct?.width}"
+                  if (k == key) return
+                  key = k
+                  io.execute {
+                      val big = direct != null && direct.width >= 400
+                      val bmp = (if (big) direct else uri?.let { fetch(a, it) }) ?: direct
+                      val scaled = bmp?.let { scaleDown(it) }
+                      if (scaled != null) main.post { if (k == key) publish(scaled, save = true) }
+                  }
+              }
+
+              private fun scaleDown(b: Bitmap): Bitmap {
+                  val m = max(b.width, b.height)
+                  if (m <= 720) return b
+                  val f = 720f / m
+                  return Bitmap.createScaledBitmap(b, (b.width * f).toInt(), (b.height * f).toInt(), true)
+              }
+
+              private fun fetch(ctx: Context, s: String): Bitmap? = runCatching {
+                  val bytes = if (s.startsWith("http")) {
+                      val c = URL(s).openConnection() as HttpURLConnection
+                      try {
+                          c.connectTimeout = 8000
+                          c.readTimeout = 8000
+                          c.inputStream.use { it.readBytes() }
+                      } finally {
+                          c.disconnect()
+                      }
+                  } else {
+                      ctx.contentResolver.openInputStream(Uri.parse(s))!!.use { it.readBytes() }
+                  }
+                  BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+              }.getOrNull()
+
+              private fun publish(b: Bitmap, save: Boolean) {
+                  cover = b
+                  accent = dominant(b)
+                  listeners.forEach { it.onCover(b, accent) }
+                  val a = app
+                  if (save && a != null) {
+                      io.execute {
+                          runCatching {
+                              FileOutputStream(File(a.filesDir, "cover.jpg")).use { b.compress(Bitmap.CompressFormat.JPEG, 90, it) }
+                          }
+                      }
+                  }
+              }
+
+              private fun loadSaved(a: Context) {
+                  io.execute {
+                      val b = runCatching {
+                          val f = File(a.filesDir, "cover.jpg")
+                          if (f.exists()) BitmapFactory.decodeFile(f.path) else null
+                      }.getOrNull()
+                      if (b != null) main.post { if (cover == null) publish(b, save = false) }
+                  }
+              }
+
+              /** The most common vivid colour of the cover, brightened so letters stay readable. */
+              fun dominant(b: Bitmap): Int {
+                  val s = Bitmap.createScaledBitmap(b, 48, 48, true)
+                  val px = IntArray(48 * 48)
+                  s.getPixels(px, 0, 48, 0, 0, 48, 48)
+                  val hsv = FloatArray(3)
+                  val w = FloatArray(24)
+                  val sumS = FloatArray(24)
+                  val sumV = FloatArray(24)
+                  for (p in px) {
+                      Color.colorToHSV(p, hsv)
+                      val wt = hsv[1] * hsv[2]
+                      val bin = (hsv[0] / 15f).toInt().coerceIn(0, 23)
+                      w[bin] += wt
+                      sumS[bin] += hsv[1] * wt
+                      sumV[bin] += hsv[2] * wt
+                  }
+                  var best = 0
+                  for (i in 1 until 24) if (w[i] > w[best]) best = i
+                  if (w[best] < 1f) return Color.WHITE // black-and-white cover
+                  val sat = (sumS[best] / w[best]).coerceIn(0.35f, 1f)
+                  return Color.HSVToColor(floatArrayOf(best * 15f + 7.5f, sat, 1f))
+              }
+          }
+          COVER_EOF
+          mkdir -p "$(dirname 'app/src/main/java/com/example/coverkeys/Dict.kt')"
+          cat > 'app/src/main/java/com/example/coverkeys/Dict.kt' <<'COVER_EOF'
+          package com.example.coverkeys
+
+          import android.content.Context
+          import java.io.File
+          import kotlin.math.ln
+
+          /**
+           * Word list (downloaded at build time, ranked by frequency) plus everything you type.
+           * Prediction, autocorrect, next-word suggestions and swipe typing all come from this.
+           */
+          class Dict(private val ctx: Context) {
+              private val base = HashMap<String, Int>()
+              private val all = ArrayList<String>()
+              private val user = HashMap<String, Int>()
+              private val bigram = HashMap<String, HashMap<String, Int>>()
+              private val alias = HashMap<String, String>()
+              private var dirty = false
+
+              private val contractions = listOf(
+                  "don't", "can't", "won't", "i'm", "i'll", "i've", "i'd", "it's", "that's", "what's", "there's",
+                  "let's", "isn't", "wasn't", "aren't", "weren't", "didn't", "doesn't", "hasn't", "haven't",
+                  "couldn't", "wouldn't", "shouldn't", "you're", "we're", "they're", "he's", "she's", "you'll",
+                  "we'll", "they'll", "you've", "we've", "they've", "how's", "who's", "where's",
+              )
+              private val starters = listOf("I", "the", "and", "to", "a")
+
+              private fun file() = File(ctx.filesDir, "dict_user.txt")
+
+              fun load() {
+                  var rank = 0
+                  try {
+                      ctx.assets.open("words.txt").bufferedReader().useLines { lines ->
+                          for (line in lines) {
+                              val w = line.trim().lowercase()
+                              if (w.isEmpty() || w.length > 20 || !w.all { it in 'a'..'z' }) continue
+                              if (base.containsKey(w)) continue
+                              base[w] = 60000 / (rank + 10)
+                              all.add(w)
+                              rank++
+                          }
+                      }
+                  } catch (e: Exception) {
+                      // no word list: only learned words will be suggested
+                  }
+                  for (c in contractions) {
+                      if (!base.containsKey(c)) {
+                          base[c] = 3000
+                          all.add(c)
+                      }
+                      val stripped = c.replace("'", "")
+                      if (!base.containsKey(stripped)) alias[stripped] = c
+                  }
+                  alias["i"] = "I"
+                  alias["i'm"] = "I'm"
+                  alias["i'll"] = "I'll"
+                  alias["i've"] = "I've"
+                  alias["i'd"] = "I'd"
+                  loadUser()
+              }
+
+              private fun loadUser() {
+                  try {
+                      val f = file()
+                      if (!f.exists()) return
+                      f.forEachLine { line ->
+                          val p = line.split("\t")
+                          if (p[0] == "w" && p.size == 3) {
+                              bump(p[1], p[2].toIntOrNull() ?: 0)
+                          } else if (p[0] == "b" && p.size == 4) {
+                              bigram.getOrPut(p[1]) { HashMap() }[p[2]] = p[3].toIntOrNull() ?: 0
+                          }
+                      }
+                  } catch (e: Exception) {
+                      // ignore a damaged file
+                  }
+              }
+
+              fun save() {
+                  if (!dirty) return
+                  dirty = false
+                  try {
+                      val sb = StringBuilder()
+                      for ((w, c) in user.entries.sortedByDescending { it.value }.take(4000)) sb.append("w\t$w\t$c\n")
+                      var n = 0
+                      for ((prev, m) in bigram) {
+                          for ((w, c) in m) {
+                              if (n++ < 8000) sb.append("b\t$prev\t$w\t$c\n")
+                          }
+                      }
+                      file().writeText(sb.toString())
+                  } catch (e: Exception) {
+                      // storage full or unavailable
+                  }
+              }
+
+              fun clearUser() {
+                  user.clear()
+                  bigram.clear()
+                  all.removeAll { !base.containsKey(it) }
+                  try {
+                      file().delete()
+                  } catch (e: Exception) {
+                  }
+                  dirty = false
+              }
+
+              private fun bump(w: String, by: Int) {
+                  val before = user[w] ?: 0
+                  user[w] = before + by
+                  if (before < 2 && before + by >= 2 && !base.containsKey(w)) all.add(w)
+              }
+
+              private fun score(w: String): Int = (base[w] ?: 0) + (user[w] ?: 0) * 300
+
+              fun known(l: String): Boolean = base.containsKey(l) || (user[l] ?: 0) >= 2
+
+              fun alias(l: String): String? = alias[l]
+
+              fun learn(word: String, prev: String) {
+                  val w = word.lowercase().trim('\'')
+                  if (w.isEmpty() || !w.all { it.isLetter() || it == '\'' }) return
+                  bump(w, 1)
+                  if (prev.isNotEmpty()) {
+                      val m = bigram.getOrPut(prev) { HashMap() }
+                      m[w] = (m[w] ?: 0) + 1
+                  }
+                  dirty = true
+              }
+
+              /** Called when the user undoes an autocorrection: never correct this word again. */
+              fun keep(word: String) {
+                  val w = word.lowercase()
+                  if (w.isEmpty()) return
+                  bump(w, 2)
+                  dirty = true
+              }
+
+              private fun completions(p: String, n: Int): List<String> {
+                  if (p.isEmpty()) return emptyList()
+                  val hits = ArrayList<String>()
+                  for (w in all) if (w.startsWith(p)) hits.add(w)
+                  hits.sortByDescending { score(it) }
+                  return if (hits.size > n) hits.subList(0, n).toList() else hits
+              }
+
+              private fun edits1(w: String): Set<String> {
+                  val out = HashSet<String>()
+                  val n = w.length
+                  for (i in 0 until n) out.add(w.substring(0, i) + w.substring(i + 1))
+                  for (i in 0 until n - 1) out.add(w.substring(0, i) + w[i + 1] + w[i] + w.substring(i + 2))
+                  for (i in 0 until n) for (c in 'a'..'z') out.add(w.substring(0, i) + c + w.substring(i + 1))
+                  for (i in 0..n) for (c in 'a'..'z') out.add(w.substring(0, i) + c + w.substring(i))
+                  return out
+              }
+
+              private fun corrections(l: String, n: Int): List<String> {
+                  if (l.length < 2 || l.length > 15) return emptyList()
+                  return edits1(l).filter { known(it) }.sortedByDescending { score(it) }.take(n)
+              }
+
+              /** What to replace an unknown word with when you press space, or null to leave it. */
+              fun correct(l: String): String? {
+                  alias[l]?.let { return it }
+                  if (known(l)) return null
+                  return corrections(l, 1).firstOrNull()
+              }
+
+              /** Best suggestion first, then the word as typed, then the rest. The bar shows [2nd, 1st, 3rd]. */
+              fun suggest(typed: String, n: Int): List<String> {
+                  val l = typed.lowercase()
+                  val comps = completions(l, n + 2).filter { it != l }
+                  if (known(l)) return (listOf(l) + comps).take(n)
+                  val best = ArrayList<String>(comps)
+                  for (c in corrections(l, 4)) if (c !in best) best.add(c)
+                  if (best.isEmpty()) return listOf(typed)
+                  val out = ArrayList<String>()
+                  out.add(best[0])
+                  out.add(typed)
+                  out.addAll(best.drop(1))
+                  return out.take(n)
+              }
+
+              fun nextWords(prev: String, n: Int): List<String> {
+                  val out = ArrayList<String>()
+                  bigram[prev]?.entries?.sortedByDescending { it.value }?.forEach { if (out.size < n) out.add(it.key) }
+                  for (w in starters) if (out.size < n && w !in out) out.add(w)
+                  return out
+              }
+
+              /** Swipe typing: words that start and end on the right keys and pass through the letters in order. */
+              fun swipe(seq: String, n: Int): List<String> {
+                  if (seq.length < 2) return emptyList()
+                  val first = seq[0]
+                  val last = seq[seq.length - 1]
+                  val scored = ArrayList<Pair<String, Double>>()
+                  for (w in all) {
+                      if (w.length < 2 || w[0] != first || w[w.length - 1] != last || w.contains('\'')) continue
+                      var si = 0
+                      var ok = true
+                      var prevCh = '\u0000'
+                      var collapsed = 0
+                      for (ch in w) {
+                          if (ch == prevCh) continue
+                          prevCh = ch
+                          collapsed++
+                          val idx = seq.indexOf(ch, si)
+                          if (idx < 0) {
+                              ok = false
+                              break
+                          }
+                          si = idx + 1
+                      }
+                      if (!ok) continue
+                      val skipped = seq.length - collapsed
+                      scored.add(w to (ln(1.0 + score(w)) + 1.5 * w.length - 0.6 * skipped))
+                  }
+                  scored.sortByDescending { it.second }
+                  return scored.take(n).map { it.first }
+              }
+          }
+          COVER_EOF
+          mkdir -p "$(dirname 'app/src/main/java/com/example/coverkeys/ImeService.kt')"
+          cat > 'app/src/main/java/com/example/coverkeys/ImeService.kt' <<'COVER_EOF'
+          package com.example.coverkeys
+
+          import android.content.ClipboardManager
+          import android.content.Context
+          import android.content.Intent
+          import android.content.SharedPreferences
+          import android.content.res.Configuration
+          import android.graphics.Bitmap
+          import android.graphics.Canvas
+          import android.graphics.Color
+          import android.graphics.Paint
+          import android.graphics.Rect
+          import android.inputmethodservice.InputMethodService
+          import android.media.AudioManager
+          import android.os.SystemClock
+          import android.text.InputType
+          import android.view.Gravity
+          import android.view.HapticFeedbackConstants
+          import android.view.KeyEvent
+          import android.view.View
+          import android.view.inputmethod.EditorInfo
+          import android.view.inputmethod.InputMethodManager
+          import android.widget.FrameLayout
+          import android.widget.HorizontalScrollView
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import kotlin.math.max
+
+          /** Draws the cover (or a plain colour) behind every part of the keyboard. */
+          class RootView(ctx: Context) : LinearLayout(ctx) {
+              var bg: Bitmap? = null
+              var solid = Color.BLACK
+              var dim = 0
+              private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
+              private val src = Rect()
+              private val dst = Rect()
+
+              init {
+                  orientation = VERTICAL
+                  setWillNotDraw(false)
+              }
+
+              override fun onDraw(c: Canvas) {
+                  val b = bg
+                  if (b == null) {
+                      c.drawColor(solid)
+                      return
+                  }
+                  val vw = width
+                  val vh = height
+                  val scale = max(vw / b.width.toFloat(), vh / b.height.toFloat())
+                  val sw = (vw / scale).toInt()
+                  val sh = (vh / scale).toInt()
+                  src.set((b.width - sw) / 2, (b.height - sh) / 2, (b.width + sw) / 2, (b.height + sh) / 2)
+                  dst.set(0, 0, vw, vh)
+                  c.drawBitmap(b, src, dst, paint)
+                  c.drawColor(Color.argb(dim * 255 / 100, 0, 0, 0))
+              }
+          }
+
+          class ImeService : InputMethodService(), KeyboardView.Host, EmojiPanel.Callback, ClipPanel.Callback, CoverTracker.Listener {
+
+              private lateinit var cfg: Cfg
+              private lateinit var dict: Dict
+              private lateinit var clips: ClipStore
+              private lateinit var root: RootView
+              private lateinit var bar: LinearLayout
+              private lateinit var toggle: TextView
+              private lateinit var toolsScroll: HorizontalScrollView
+              private lateinit var toolsRow: LinearLayout
+              private lateinit var kb: KeyboardView
+              private lateinit var holder: FrameLayout
+              private lateinit var emoji: EmojiPanel
+              private lateinit var clipPanel: ClipPanel
+              private val slots = ArrayList<TextView>()
+              private var slotWords = arrayOfNulls<String>(3)
+
+              private var built = false
+              private val composing = StringBuilder()
+              private var prevWord = ""
+              private var mode = 0 // 0 keyboard, 1 emoji, 2 emoji search, 3 clipboard
+              private var showTools = false
+              private var composeOk = true
+              private val searchQuery = StringBuilder()
+              private var revertOrig: String? = null
+              private var revertNew = ""
+              private var revertTrail = ""
+              private var lastSpaceAt = 0L
+              private var lastShiftAt = 0L
+              private var fgColor = Color.WHITE
+              private var seenReset = 0L
+              private var clipboard: ClipboardManager? = null
+
+              private val clipListener = ClipboardManager.OnPrimaryClipChangedListener { grabClip() }
+              private val prefListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+                  if (key != null && key in Cfg.CONFIG_KEYS && built) reloadCfg()
+              }
+
+              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+              // ---------------------------------------------------------------- lifecycle
+
+              override fun onCreate() {
+                  super.onCreate()
+                  cfg = Cfg.load(this)
+                  dict = Dict(this)
+                  dict.load()
+                  clips = ClipStore(this)
+                  seenReset = Cfg.sp(this).getLong("dictReset", 0L)
+                  Cfg.sp(this).registerOnSharedPreferenceChangeListener(prefListener)
+                  clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                  try {
+                      clipboard?.addPrimaryClipChangedListener(clipListener)
+                  } catch (e: Exception) {
+                      // clipboard history will only update when the keyboard opens
+                  }
+                  CoverTracker.start(this)
+                  CoverTracker.add(this)
+              }
+
+              override fun onDestroy() {
+                  CoverTracker.remove(this)
+                  Cfg.sp(this).unregisterOnSharedPreferenceChangeListener(prefListener)
+                  try {
+                      clipboard?.removePrimaryClipChangedListener(clipListener)
+                  } catch (e: Exception) {
+                  }
+                  dict.save()
+                  super.onDestroy()
+              }
+
+              override fun onEvaluateFullscreenMode(): Boolean = false
+
+              override fun onCreateInputView(): View {
+                  root = RootView(this)
+                  bar = LinearLayout(this)
+                  bar.orientation = LinearLayout.HORIZONTAL
+                  bar.gravity = Gravity.CENTER_VERTICAL
+                  toggle = TextView(this)
+                  toggle.text = "⋯"
+                  toggle.textSize = 22f
+                  toggle.gravity = Gravity.CENTER
+                  toggle.setOnClickListener {
+                      showTools = !showTools
+                      updateBar()
+                  }
+                  bar.addView(toggle, LinearLayout.LayoutParams(dp(46), LinearLayout.LayoutParams.MATCH_PARENT))
+                  slots.clear()
+                  for (i in 0 until 3) {
+                      val tv = TextView(this)
+                      tv.textSize = 17f
+                      tv.gravity = Gravity.CENTER
+                      tv.maxLines = 1
+                      tv.setOnClickListener { onSuggestion(i) }
+                      slots.add(tv)
+                      bar.addView(tv, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
+                  }
+                  toolsRow = LinearLayout(this)
+                  toolsRow.orientation = LinearLayout.HORIZONTAL
+                  toolsScroll = HorizontalScrollView(this)
+                  toolsScroll.isHorizontalScrollBarEnabled = false
+                  toolsScroll.addView(toolsRow)
+                  bar.addView(toolsScroll, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
+                  root.addView(bar, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(44)))
+
+                  kb = KeyboardView(this)
+                  kb.host = this
+                  root.addView(kb, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+
+                  holder = FrameLayout(this)
+                  emoji = EmojiPanel(this, this)
+                  clipPanel = ClipPanel(this, clips, this)
+                  holder.addView(emoji, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+                  holder.addView(clipPanel, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+                  root.addView(holder, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(200)))
+
+                  built = true
+                  reloadCfg()
+                  setMode(0)
+                  return root
+              }
+
+              override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
+                  super.onStartInputView(info, restarting)
+                  if (!built) return
+                  val r = Cfg.sp(this).getLong("dictReset", 0L)
+                  if (r != seenReset) {
+                      seenReset = r
+                      dict.clearUser()
+                  }
+                  reloadCfg()
+                  val t = info?.inputType ?: 0
+                  val cls = t and InputType.TYPE_MASK_CLASS
+                  val v = t and InputType.TYPE_MASK_VARIATION
+                  val noWords = listOf(
+                      InputType.TYPE_TEXT_VARIATION_PASSWORD, InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD,
+                      InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD, InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS,
+                      InputType.TYPE_TEXT_VARIATION_WEB_EMAIL_ADDRESS, InputType.TYPE_TEXT_VARIATION_URI,
+                  )
+                  composeOk = cls == InputType.TYPE_CLASS_TEXT && v !in noWords &&
+                      (t and InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS) == 0
+                  kb.setPage(
+                      if (cls == InputType.TYPE_CLASS_NUMBER || cls == InputType.TYPE_CLASS_PHONE || cls == InputType.TYPE_CLASS_DATETIME) 1 else 0,
+                  )
+                  composing.clear()
+                  revertOrig = null
+                  prevWord = ""
+                  searchQuery.clear()
+                  setMode(0)
+                  showTools = false
+                  updateBar()
+                  grabClip()
+                  updateAutoShift()
+                  updateSuggestions()
+              }
+
+              override fun onFinishInputView(finishingInput: Boolean) {
+                  super.onFinishInputView(finishingInput)
+                  currentInputConnection?.finishComposingText()
+                  composing.clear()
+                  if (::dict.isInitialized) dict.save()
+                  if (built) setMode(0)
+              }
+
+              override fun onUpdateSelection(
+                  oldSelStart: Int, oldSelEnd: Int, newSelStart: Int, newSelEnd: Int,
+                  candidatesStart: Int, candidatesEnd: Int,
+              ) {
+                  super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd)
+                  if (!built) return
+                  if (composing.isNotEmpty() && (newSelStart != candidatesEnd || newSelEnd != candidatesEnd)) {
+                      composing.clear()
+                      currentInputConnection?.finishComposingText()
+                  }
+                  if (composing.isEmpty()) {
+                      updateAutoShift()
+                      updateSuggestions()
+                  }
+              }
+
+              override fun onCover(bitmap: Bitmap?, accent: Int) {
+                  if (built) applyTheme()
+              }
+
+              // ---------------------------------------------------------------- settings and theme
+
+              private fun reloadCfg() {
+                  cfg = Cfg.load(this)
+                  kb.configure(cfg.height, cfg.numberRow, cfg.oneHanded, cfg.swipe)
+                  buildTools()
+                  applyTheme()
+                  updateSuggestions()
+              }
+
+              private fun applyTheme() {
+                  if (!built) return
+                  val night = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+                  val cover = CoverTracker.cover
+                  val acc = CoverTracker.accent
+                  val name = if (cfg.theme == "system") (if (night) "dark" else "light") else cfg.theme
+                  val t: KbTheme
+                  var bg: Bitmap? = null
+                  var solid: Int
+                  if (name == "light") {
+                      solid = 0xFFE9EAEE.toInt()
+                      t = KbTheme(Color.WHITE, 0xFFD0D3DA.toInt(), 0xFF202124.toInt(), 0xFF202124.toInt(), 0xFF3B82F6.toInt(), Color.WHITE, 0xFFC9CCD3.toInt(), 0x88000000.toInt())
+                  } else if (name == "dark" || cover == null) {
+                      solid = 0xFF1B1B1F.toInt()
+                      t = KbTheme(0xFF37373D.toInt(), 0xFF2A2A2F.toInt(), Color.WHITE, Color.WHITE, 0xFF5B9DFF.toInt(), Color.BLACK, 0xFF55555C.toInt(), 0x88FFFFFF.toInt())
+                  } else {
+                      solid = Color.BLACK
+                      bg = cover
+                      t = KbTheme(
+                          Color.argb(110, 0, 0, 0), Color.argb(150, 0, 0, 0), acc, acc, acc, Color.BLACK,
+                          Color.argb(120, 255, 255, 255), Color.argb(150, Color.red(acc), Color.green(acc), Color.blue(acc)),
+                      )
+                  }
+                  root.bg = bg
+                  root.solid = solid
+                  root.dim = cfg.dim
+                  root.invalidate()
+                  kb.theme = t
+                  fgColor = t.text
+                  toggle.setTextColor(fgColor)
+                  for (s in slots) s.setTextColor(fgColor)
+                  for (i in 0 until toolsRow.childCount) (toolsRow.getChildAt(i) as TextView).setTextColor(fgColor)
+                  emoji.applyColors(fgColor)
+                  clipPanel.applyColors(fgColor)
+              }
+
+              // ---------------------------------------------------------------- top bar and toolbar
+
+              private fun updateBar() {
+                  for (s in slots) s.visibility = if (showTools) View.GONE else View.VISIBLE
+                  toolsScroll.visibility = if (showTools) View.VISIBLE else View.GONE
+                  toggle.text = if (showTools) "‹" else "⋯"
+              }
+
+              private fun buildTools() {
+                  toolsRow.removeAllViews()
+                  for (name in cfg.toolbar) {
+                      val tv = TextView(this)
+                      tv.text = when (name) {
+                          "emoji" -> "😊"
+                          "clip" -> "📋"
+                          "paste" -> "Paste"
+                          "select" -> "Select all"
+                          "copy" -> "Copy"
+                          "onehand" -> "↔"
+                          "theme" -> "🎨"
+                          else -> "⚙"
+                      }
+                      tv.textSize = if (name.length > 5 || name == "paste" || name == "copy") 14f else 20f
+                      tv.gravity = Gravity.CENTER
+                      tv.setPadding(dp(14), 0, dp(14), 0)
+                      tv.setTextColor(fgColor)
+                      tv.setOnClickListener { runTool(name) }
+                      toolsRow.addView(tv, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.MATCH_PARENT))
+                  }
+              }
+
+              private fun runTool(name: String) {
+                  finishWord("")
+                  val ic = currentInputConnection
+                  when (name) {
+                      "emoji" -> openEmoji()
+                      "clip" -> {
+                          grabClip()
+                          setMode(3)
+                      }
+                      "paste" -> ic?.performContextMenuAction(android.R.id.paste)
+                      "select" -> ic?.performContextMenuAction(android.R.id.selectAll)
+                      "copy" -> ic?.performContextMenuAction(android.R.id.copy)
+                      "onehand" -> {
+                          val n = when (cfg.oneHanded) {
+                              "off" -> "left"
+                              "left" -> "right"
+                              else -> "off"
+                          }
+                          Cfg.sp(this).edit().putString("oneHanded", n).apply()
+                      }
+                      "theme" -> {
+                          val n = when (cfg.theme) {
+                              "cover" -> "light"
+                              "light" -> "dark"
+                              "dark" -> "system"
+                              else -> "cover"
+                          }
+                          Cfg.sp(this).edit().putString("theme", n).apply()
+                      }
+                      "settings" -> openSettings()
+                  }
+              }
+
+              private fun openSettings() {
+                  val i = Intent(this, MainActivity::class.java)
+                  i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                  startActivity(i)
+              }
+
+              private fun grabClip() {
+                  try {
+                      val t = clipboard?.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString()
+                      if (!t.isNullOrBlank()) clips.add(t)
+                  } catch (e: Exception) {
+                      // clipboard not readable right now
+                  }
+              }
+
+              // ---------------------------------------------------------------- panels
+
+              private fun setMode(m: Int) {
+                  mode = m
+                  bar.visibility = if (m == 0) View.VISIBLE else View.GONE
+                  kb.visibility = if (m == 0 || m == 2) View.VISIBLE else View.GONE
+                  holder.visibility = if (m == 0) View.GONE else View.VISIBLE
+                  emoji.visibility = if (m == 1 || m == 2) View.VISIBLE else View.GONE
+                  clipPanel.visibility = if (m == 3) View.VISIBLE else View.GONE
+                  val lp = holder.layoutParams
+                  lp.height = if (m == 2) dp(170) else kb.desiredHeight() + dp(44)
+                  holder.layoutParams = lp
+                  if (m == 3) clipPanel.refresh()
+              }
+
+              private fun openEmoji() {
+                  searchQuery.clear()
+                  emoji.setQuery("")
+                  setMode(1)
+              }
+
+              override fun onEmoji(s: String) {
+                  currentInputConnection?.commitText(s, 1)
+              }
+
+              override fun onBack() {
+                  searchQuery.clear()
+                  emoji.setQuery("")
+                  setMode(0)
+                  updateSuggestions()
+              }
+
+              override fun onDelete() {
+                  sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL)
+              }
+
+              override fun onSearchTap() {
+                  setMode(2)
+              }
+
+              override fun onPasteClip(text: String) {
+                  currentInputConnection?.commitText(text, 1)
+                  setMode(0)
+              }
+
+              // ---------------------------------------------------------------- typing
+
+              override fun onFeedback() {
+                  if (!::cfg.isInitialized) return
+                  if (cfg.haptic) kb.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                  if (cfg.sound) (getSystemService(Context.AUDIO_SERVICE) as? AudioManager)?.playSoundEffect(AudioManager.FX_KEYPRESS_STANDARD)
+              }
+
+              override fun onChar(c: Char) {
+                  if (mode == 2) {
+                      searchQuery.append(c)
+                      emoji.setQuery(searchQuery.toString())
+                      return
+                  }
+                  val ic = currentInputConnection ?: return
+                  revertOrig = null
+                  val wordChar = composeOk && (c.isLetter() || (c == '\'' && composing.isNotEmpty()))
+                  if (wordChar) {
+                      composing.append(c)
+                      ic.setComposingText(composing, 1)
+                  } else {
+                      finishWord("")
+                      ic.commitText(c.toString(), 1)
+                      if (c == '.' || c == '!' || c == '?') prevWord = ""
+                  }
+                  afterChar()
+              }
+
+              override fun onSpecial(code: Int) {
+                  val ic = currentInputConnection
+                  if (mode == 2) {
+                      when (code) {
+                          K_SPACE -> {
+                              searchQuery.append(' ')
+                              emoji.setQuery(searchQuery.toString())
+                          }
+                          K_DEL -> {
+                              if (searchQuery.isNotEmpty()) searchQuery.deleteCharAt(searchQuery.length - 1)
+                              emoji.setQuery(searchQuery.toString())
+                          }
+                          K_ENTER -> setMode(1)
+                          K_SHIFT -> toggleShift()
+                      }
+                      return
+                  }
+                  when (code) {
+                      K_SHIFT -> toggleShift()
+                      K_DEL -> doDelete()
+                      K_SPACE -> {
+                          revertOrig = null
+                          if (ic == null) return
+                          val now = SystemClock.uptimeMillis()
+                          if (composing.isNotEmpty()) {
+                              finishWord(" ")
+                              lastSpaceAt = now
+                          } else if (cfg.doubleSpace && now - lastSpaceAt < 500 && endsWithWordSpace()) {
+                              ic.deleteSurroundingText(1, 0)
+                              ic.commitText(". ", 1)
+                              prevWord = ""
+                              lastSpaceAt = 0L
+                          } else {
+                              ic.commitText(" ", 1)
+                              lastSpaceAt = now
+                          }
+                          afterChar()
+                      }
+                      K_ENTER -> {
+                          revertOrig = null
+                          finishWord("")
+                          val info = currentInputEditorInfo
+                          val action = (info?.imeOptions ?: 0) and EditorInfo.IME_MASK_ACTION
+                          val multi = ((info?.inputType ?: 0) and InputType.TYPE_TEXT_FLAG_MULTI_LINE) != 0
+                          val noAction = ((info?.imeOptions ?: 0) and EditorInfo.IME_FLAG_NO_ENTER_ACTION) != 0
+                          if (!multi && !noAction && action != EditorInfo.IME_ACTION_NONE && action != EditorInfo.IME_ACTION_UNSPECIFIED) {
+                              ic?.performEditorAction(action)
+                          } else {
+                              sendDownUpKeyEvents(KeyEvent.KEYCODE_ENTER)
+                          }
+                          prevWord = ""
+                          afterChar()
+                      }
+                      K_EMOJI -> {
+                          finishWord("")
+                          openEmoji()
+                      }
+                      K_ONEHAND -> Cfg.sp(this).edit().putString("oneHanded", "off").apply()
+                      K_PICKER -> (getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager)?.showInputMethodPicker()
+                      K_SETTINGS -> openSettings()
+                  }
+              }
+
+              private fun toggleShift() {
+                  val now = SystemClock.uptimeMillis()
+                  kb.shift = when {
+                      kb.shift == 0 -> 1
+                      kb.shift == 1 && now - lastShiftAt < 400 -> 2
+                      else -> 0
+                  }
+                  lastShiftAt = now
+              }
+
+              private fun doDelete() {
+                  val ic = currentInputConnection ?: return
+                  val ro = revertOrig
+                  if (ro != null && composing.isEmpty()) {
+                      ic.deleteSurroundingText(revertNew.length + revertTrail.length, 0)
+                      composing.append(ro)
+                      ic.setComposingText(composing, 1)
+                      dict.keep(ro)
+                      revertOrig = null
+                      updateSuggestions()
+                      return
+                  }
+                  revertOrig = null
+                  if (composing.isNotEmpty()) {
+                      composing.deleteCharAt(composing.length - 1)
+                      if (composing.isEmpty()) ic.commitText("", 1) else ic.setComposingText(composing, 1)
+                  } else {
+                      sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL)
+                  }
+                  updateAutoShift()
+                  updateSuggestions()
+              }
+
+              private fun endsWithWordSpace(): Boolean {
+                  val t = currentInputConnection?.getTextBeforeCursor(2, 0)?.toString() ?: return false
+                  return t.length == 2 && t[1] == ' ' && t[0].isLetterOrDigit()
+              }
+
+              private fun afterChar() {
+                  if (kb.shift == 1) kb.shift = 0
+                  updateAutoShift()
+                  updateSuggestions()
+              }
+
+              private fun updateAutoShift() {
+                  if (!built || !cfg.autocap || kb.shift == 2 || kb.page != 0) return
+                  val ei = currentInputEditorInfo ?: return
+                  if (ei.inputType == InputType.TYPE_NULL) return
+                  val caps = currentInputConnection?.getCursorCapsMode(ei.inputType) ?: 0
+                  kb.shift = if (caps != 0) 1 else 0
+              }
+
+              private fun matchCase(typed: String, w: String): String = when {
+                  typed.length > 1 && typed.all { it.isUpperCase() } -> w.uppercase()
+                  typed.isNotEmpty() && typed[0].isUpperCase() -> w.replaceFirstChar { it.uppercase() }
+                  else -> w
+              }
+
+              /** Commits the word being typed, fixing it first if autocorrect is on, then adds [trail]. */
+              private fun finishWord(trail: String) {
+                  val ic = currentInputConnection ?: return
+                  if (composing.isEmpty()) {
+                      if (trail.isNotEmpty()) ic.commitText(trail, 1)
+                      return
+                  }
+                  val w = composing.toString()
+                  var out = w
+                  val a = dict.alias(w.lowercase())
+                  if (a != null) {
+                      out = if (w.length > 1 && w.all { it.isUpperCase() }) a.uppercase() else a
+                  } else if (cfg.autocorrect && w.length >= 2 && !dict.known(w.lowercase())) {
+                      val c = dict.correct(w.lowercase())
+                      if (c != null) out = matchCase(w, c)
+                  }
+                  ic.commitText(out + trail, 1)
+                  composing.clear()
+                  dict.learn(out, prevWord)
+                  prevWord = out.lowercase().trim('\'')
+                  if (out != w && trail.isNotEmpty()) {
+                      revertOrig = w
+                      revertNew = out
+                      revertTrail = trail
+                  } else {
+                      revertOrig = null
+                  }
+              }
+
+              override fun onSwipe(letters: String) {
+                  if (mode == 2) return
+                  val ic = currentInputConnection ?: return
+                  val words = dict.swipe(letters.lowercase(), 3)
+                  if (words.isEmpty()) return
+                  finishWord("")
+                  val w = if (kb.shift != 0) words[0].replaceFirstChar { it.uppercase() } else words[0]
+                  val before = ic.getTextBeforeCursor(1, 0)?.toString() ?: ""
+                  val lead = if (before.isNotEmpty() && !before[0].isWhitespace() && !"([{\"".contains(before[0])) " " else ""
+                  ic.commitText("$lead$w ", 1)
+                  dict.learn(w, prevWord)
+                  prevWord = w.lowercase()
+                  revertOrig = null
+                  afterChar()
+              }
+
+              override fun onCursor(delta: Int) {
+                  if (composing.isNotEmpty()) {
+                      composing.clear()
+                      currentInputConnection?.finishComposingText()
+                  }
+                  sendDownUpKeyEvents(if (delta > 0) KeyEvent.KEYCODE_DPAD_RIGHT else KeyEvent.KEYCODE_DPAD_LEFT)
+              }
+
+              // ---------------------------------------------------------------- suggestions
+
+              private fun updateSuggestions() {
+                  if (!built) return
+                  val typed = composing.toString()
+                  val list: List<String> = if (!cfg.predict || !composeOk) {
+                      emptyList()
+                  } else if (typed.isEmpty()) {
+                      dict.nextWords(prevWord, 3).map { if (kb.shift != 0) it.replaceFirstChar { c -> c.uppercase() } else it }
+                  } else {
+                      dict.suggest(typed, 3).map { matchCase(typed, it) }
+                  }
+                  val a = arrayOfNulls<String>(3)
+                  a[1] = list.getOrNull(0)
+                  a[0] = list.getOrNull(1)
+                  a[2] = list.getOrNull(2)
+                  slotWords = a
+                  for (i in 0 until 3) {
+                      slots[i].text = a[i] ?: ""
+                      slots[i].typeface = if (i == 1) android.graphics.Typeface.DEFAULT_BOLD else android.graphics.Typeface.DEFAULT
+                  }
+              }
+
+              private fun onSuggestion(i: Int) {
+                  val w = slotWords[i] ?: return
+                  val ic = currentInputConnection ?: return
+                  onFeedback()
+                  revertOrig = null
+                  composing.clear()
+                  ic.commitText("$w ", 1)
+                  dict.learn(w, prevWord)
+                  prevWord = w.lowercase().trim('\'')
+                  lastSpaceAt = SystemClock.uptimeMillis()
+                  afterChar()
+              }
+          }
+          COVER_EOF
+          mkdir -p "$(dirname 'app/src/main/java/com/example/coverkeys/KeyboardView.kt')"
+          cat > 'app/src/main/java/com/example/coverkeys/KeyboardView.kt' <<'COVER_EOF'
+          package com.example.coverkeys
+
+          import android.content.Context
+          import android.graphics.Canvas
+          import android.graphics.Paint
+          import android.graphics.Path
+          import android.graphics.RectF
+          import android.graphics.Typeface
+          import android.os.Handler
+          import android.os.Looper
+          import android.util.SparseArray
+          import android.view.MotionEvent
+          import android.view.View
+          import kotlin.math.abs
+          import kotlin.math.hypot
+          import kotlin.math.min
+
+          const val K_SHIFT = -1
+          const val K_DEL = -2
+          const val K_ENTER = -3
+          const val K_SYM1 = -4
+          const val K_SYM2 = -5
+          const val K_ABC = -6
+          const val K_EMOJI = -7
+          const val K_ONEHAND = -8
+          const val K_PICKER = -9
+          const val K_SETTINGS = -10
+          const val K_SPACE = 32
+
+          class KbTheme(
+              val keyBg: Int,
+              val funcBg: Int,
+              val text: Int,
+              val funcText: Int,
+              val accent: Int,
+              val accentText: Int,
+              val pressed: Int,
+              val hint: Int,
+          )
+
+          class Key(val label: String, val code: Int, val weight: Float) {
+              val rect = RectF()
+          }
+
+          /** The key grid: drawn and touch-handled by hand so typing stays instant. */
+          class KeyboardView(ctx: Context) : View(ctx) {
+
+              interface Host {
+                  fun onChar(c: Char)
+                  fun onSpecial(code: Int)
+                  fun onSwipe(letters: String)
+                  fun onCursor(delta: Int)
+                  fun onFeedback()
+              }
+
+              private class Ptr(var key: Key?, val sx: Float, val sy: Float) {
+                  val visited = StringBuilder()
+                  val path = Path()
+                  var swiping = false
+                  var longFired = false
+                  var cursorMode = false
+                  var lastX = sx
+                  var cursorAcc = 0f
+                  var longRun: Runnable? = null
+                  var repRun: Runnable? = null
+              }
+
+              var host: Host? = null
+              var theme = KbTheme(0xFF37373D.toInt(), 0xFF2A2A2F.toInt(), -1, -1, 0xFF5B9DFF.toInt(), -16777216, 0xFF55555C.toInt(), 0x88FFFFFF.toInt())
+                  set(v) {
+                      field = v
+                      invalidate()
+                  }
+              var shift = 0
+                  set(v) {
+                      field = v
+                      invalidate()
+                  }
+              var page = 0
+                  private set
+
+              private var heightPct = 100
+              private var numberRow = false
+              private var oneHanded = "off"
+              private var swipeEnabled = true
+              private var rows: List<List<Key>> = emptyList()
+              private var areaX = 0f
+              private var areaW = 0f
+              private val sideRect = RectF()
+              private val d = resources.displayMetrics.density
+              private val handler = Handler(Looper.getMainLooper())
+              private val ptrs = SparseArray<Ptr>()
+              private val fill = Paint(Paint.ANTI_ALIAS_FLAG)
+              private val txt = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                  textAlign = Paint.Align.CENTER
+                  typeface = Typeface.DEFAULT
+              }
+              private val trail = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                  style = Paint.Style.STROKE
+                  strokeWidth = 6f * d
+                  strokeCap = Paint.Cap.ROUND
+                  strokeJoin = Paint.Join.ROUND
+              }
+
+              init {
+                  build()
+              }
+
+              fun configure(heightPct: Int, numberRow: Boolean, oneHanded: String, swipe: Boolean) {
+                  this.heightPct = heightPct
+                  this.numberRow = numberRow
+                  this.oneHanded = oneHanded
+                  this.swipeEnabled = swipe
+                  build()
+                  layoutKeys()
+                  requestLayout()
+                  invalidate()
+              }
+
+              fun setPage(p: Int) {
+                  if (p == page) return
+                  page = p
+                  build()
+                  layoutKeys()
+                  requestLayout()
+                  invalidate()
+              }
+
+              private fun chars(s: String): List<Key> = s.map { Key(it.toString(), it.code, 1f) }
+
+              private fun build() {
+                  val r = ArrayList<List<Key>>()
+                  val delKey = Key("⌫", K_DEL, 1.5f)
+                  when (page) {
+                      0 -> {
+                          if (numberRow) r.add(chars("1234567890"))
+                          r.add(chars("qwertyuiop"))
+                          r.add(listOf(Key("", 0, 0.5f)) + chars("asdfghjkl") + listOf(Key("", 0, 0.5f)))
+                          r.add(listOf(Key("⇧", K_SHIFT, 1.5f)) + chars("zxcvbnm") + listOf(delKey))
+                      }
+                      1 -> {
+                          r.add(chars("1234567890"))
+                          r.add(chars("@#\$%&-+()/"))
+                          r.add(listOf(Key("=\\<", K_SYM2, 1.5f)) + chars("*\"':;!?") + listOf(delKey))
+                      }
+                      else -> {
+                          r.add(chars("~`|•√π÷×¶∆"))
+                          r.add(chars("£¢€¥^°={}\\"))
+                          r.add(listOf(Key("?123", K_SYM1, 1.5f)) + chars("%©®™✓[]") + listOf(delKey))
+                      }
+                  }
+                  r.add(
+                      listOf(
+                          Key(if (page == 0) "?123" else "ABC", if (page == 0) K_SYM1 else K_ABC, 1.5f),
+                          Key(",", ','.code, 1f),
+                          Key("☺", K_EMOJI, 1f),
+                          Key(" ", K_SPACE, 4f),
+                          Key(".", '.'.code, 1f),
+                          Key("↵", K_ENTER, 1.5f),
+                      ),
+                  )
+                  rows = r
+              }
+
+              private fun gap() = 6f * d
+
+              private fun keyH(): Float {
+                  val dm = resources.displayMetrics
+                  val base = 50f * d * heightPct / 100f
+                  val n = rows.size
+                  val maxTotal = dm.heightPixels * 0.52f
+                  return min(base, (maxTotal - gap() * (n + 1)) / n)
+              }
+
+              fun desiredHeight(): Int = (rows.size * keyH() + gap() * (rows.size + 1)).toInt()
+
+              override fun onMeasure(w: Int, h: Int) {
+                  setMeasuredDimension(MeasureSpec.getSize(w), desiredHeight())
+              }
+
+              override fun onSizeChanged(w: Int, h: Int, ow: Int, oh: Int) {
+                  super.onSizeChanged(w, h, ow, oh)
+                  layoutKeys()
+              }
+
+              private fun layoutKeys() {
+                  val w = width.toFloat()
+                  if (w <= 0f) return
+                  val g = gap()
+                  val kh = keyH()
+                  val side = if (oneHanded == "off") 0f else w * 0.2f
+                  areaW = w - side
+                  areaX = if (oneHanded == "right") side else 0f
+                  if (oneHanded == "left") sideRect.set(areaW, 0f, w, height.toFloat()) else sideRect.set(0f, 0f, side, height.toFloat())
+                  rows.forEachIndexed { i, row ->
+                      val total = row.sumOf { it.weight.toDouble() }.toFloat()
+                      var x = areaX
+                      val y = g + i * (kh + g)
+                      for (k in row) {
+                          val kw = areaW * k.weight / total
+                          k.rect.set(x + g / 2, y, x + kw - g / 2, y + kh)
+                          x += kw
+                      }
+                  }
+              }
+
+              private fun isLetter(k: Key) = page == 0 && k.code > 0 && k.label.length == 1 && k.label[0].isLetter()
+
+              private fun keyAt(x: Float, y: Float): Key? {
+                  if (rows.isEmpty()) return null
+                  val g = gap()
+                  val kh = keyH()
+                  val ri = ((y - g / 2) / (kh + g)).toInt().coerceIn(0, rows.size - 1)
+                  val row = rows[ri]
+                  for (k in row) if (k.code != 0 && x >= k.rect.left - g / 2 && x < k.rect.right + g / 2) return k
+                  if (x < areaX || x > areaX + areaW) return null
+                  return row.filter { it.code != 0 }.minByOrNull { abs(it.rect.centerX() - x) }
+              }
+
+              // ---------------------------------------------------------------- drawing
+
+              override fun onDraw(c: Canvas) {
+                  val t = theme
+                  val kh = keyH()
+                  val rad = 9f * d
+                  rows.forEach { row ->
+                      for (k in row) {
+                          if (k.code == 0) continue
+                          val func = k.code < 0 && k.code != K_ENTER
+                          val isEnter = k.code == K_ENTER
+                          var pressed = false
+                          for (i in 0 until ptrs.size()) if (ptrs.valueAt(i).key === k && !ptrs.valueAt(i).swiping) pressed = true
+                          val active = k.code == K_SHIFT && shift != 0
+                          fill.color = when {
+                              pressed -> t.pressed
+                              isEnter || active -> t.accent
+                              func -> t.funcBg
+                              else -> t.keyBg
+                          }
+                          c.drawRoundRect(k.rect, rad, rad, fill)
+                          txt.color = if (isEnter || active) t.accentText else if (func) t.funcText else t.text
+                          var label = k.label
+                          if (k.code == K_SHIFT && shift == 2) label = "⇪"
+                          if (isLetter(k) && shift != 0) label = label.uppercase()
+                          txt.textSize = if (func || isEnter || k.code == K_SYM1 || k.code == K_ABC) kh * 0.34f else kh * 0.46f
+                          val cy = k.rect.centerY() - (txt.descent() + txt.ascent()) / 2
+                          if (label.isNotBlank()) c.drawText(label, k.rect.centerX(), cy, txt)
+                          if (page == 0 && !numberRow && k.code > 0) {
+                              val i = "qwertyuiop".indexOf(k.label)
+                              if (i >= 0 && k.label.length == 1) {
+                                  txt.textSize = kh * 0.22f
+                                  txt.color = t.hint
+                                  c.drawText("1234567890"[i].toString(), k.rect.right - kh * 0.16f, k.rect.top + kh * 0.28f, txt)
+                              }
+                          }
+                      }
+                  }
+                  if (oneHanded != "off") {
+                      fill.color = t.funcBg
+                      c.drawRoundRect(sideRect.left + 4 * d, 6 * d, sideRect.right - 4 * d, height - 6 * d, rad, rad, fill)
+                      txt.color = t.funcText
+                      txt.textSize = kh * 0.5f
+                      val cy = sideRect.centerY() - (txt.descent() + txt.ascent()) / 2
+                      c.drawText(if (oneHanded == "left") "⇥" else "⇤", sideRect.centerX(), cy, txt)
+                  }
+                  trail.color = t.accent
+                  for (i in 0 until ptrs.size()) {
+                      val p = ptrs.valueAt(i)
+                      if (p.swiping) c.drawPath(p.path, trail)
+                  }
+              }
+
+              // ---------------------------------------------------------------- touch
+
+              override fun onTouchEvent(e: MotionEvent): Boolean {
+                  when (e.actionMasked) {
+                      MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
+                          val i = e.actionIndex
+                          down(e.getPointerId(i), e.getX(i), e.getY(i))
+                      }
+                      MotionEvent.ACTION_MOVE -> for (i in 0 until e.pointerCount) move(e.getPointerId(i), e.getX(i), e.getY(i))
+                      MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
+                          val i = e.actionIndex
+                          up(e.getPointerId(i), e.getX(i), e.getY(i), false)
+                      }
+                      MotionEvent.ACTION_CANCEL -> {
+                          while (ptrs.size() > 0) up(ptrs.keyAt(0), 0f, 0f, true)
+                      }
+                  }
+                  return true
+              }
+
+              private fun down(id: Int, x: Float, y: Float) {
+                  if (oneHanded != "off" && sideRect.contains(x, y)) {
+                      host?.onFeedback()
+                      host?.onSpecial(K_ONEHAND)
+                      return
+                  }
+                  val k = keyAt(x, y)
+                  val p = Ptr(k, x, y)
+                  ptrs.put(id, p)
+                  if (k == null || k.code == 0) return
+                  host?.onFeedback()
+                  if (isLetter(k)) {
+                      p.visited.append(k.label[0])
+                      p.path.moveTo(x, y)
+                  }
+                  if (k.code == K_DEL) {
+                      host?.onSpecial(K_DEL)
+                      val rep = Runnable {
+                          host?.onSpecial(K_DEL)
+                          p.repRun?.let { handler.postDelayed(it, 45) }
+                      }
+                      p.repRun = rep
+                      handler.postDelayed(rep, 380)
+                  } else if (k.code == K_SPACE || k.code == ','.code || ("qwertyuiop".indexOf(k.label) >= 0 && page == 0 && !numberRow)) {
+                      val lp = Runnable {
+                          p.longFired = true
+                          longPress(k)
+                      }
+                      p.longRun = lp
+                      handler.postDelayed(lp, 420)
+                  }
+                  invalidate()
+              }
+
+              private fun longPress(k: Key) {
+                  host?.onFeedback()
+                  when {
+                      k.code == K_SPACE -> host?.onSpecial(K_PICKER)
+                      k.code == ','.code -> host?.onSpecial(K_SETTINGS)
+                      else -> {
+                          val i = "qwertyuiop".indexOf(k.label)
+                          if (i >= 0) host?.onChar("1234567890"[i])
+                      }
+                  }
+              }
+
+              private fun move(id: Int, x: Float, y: Float) {
+                  val p = ptrs.get(id) ?: return
+                  val k0 = p.key ?: return
+                  if (k0.code == K_SPACE && !p.longFired) {
+                      if (!p.cursorMode && abs(x - p.sx) > 16 * d) {
+                          p.cursorMode = true
+                          p.longRun?.let { handler.removeCallbacks(it) }
+                      }
+                      if (p.cursorMode) {
+                          p.cursorAcc += x - p.lastX
+                          val step = 20 * d
+                          while (p.cursorAcc > step) {
+                              host?.onCursor(1)
+                              p.cursorAcc -= step
+                          }
+                          while (p.cursorAcc < -step) {
+                              host?.onCursor(-1)
+                              p.cursorAcc += step
+                          }
+                      }
+                      p.lastX = x
+                      return
+                  }
+                  if (swipeEnabled && isLetter(k0) && p.visited.isNotEmpty()) {
+                      val k = keyAt(x, y)
+                      if (k != null && isLetter(k) && p.visited[p.visited.length - 1] != k.label[0]) p.visited.append(k.label[0])
+                      p.path.lineTo(x, y)
+                      if (!p.swiping && p.visited.length >= 2 && hypot(x - p.sx, y - p.sy) > areaW / 10f * 1.1f) {
+                          p.swiping = true
+                          p.longRun?.let { handler.removeCallbacks(it) }
+                      }
+                      if (p.swiping) invalidate()
+                  }
+              }
+
+              private fun up(id: Int, x: Float, y: Float, cancel: Boolean) {
+                  val p = ptrs.get(id) ?: return
+                  ptrs.remove(id)
+                  p.longRun?.let { handler.removeCallbacks(it) }
+                  p.repRun?.let { handler.removeCallbacks(it) }
+                  val k0 = p.key
+                  if (!cancel && k0 != null && k0.code != 0) {
+                      if (p.swiping) {
+                          host?.onSwipe(p.visited.toString())
+                      } else if (k0.code != K_DEL && !p.cursorMode && !p.longFired) {
+                          commit(keyAt(x, y) ?: k0)
+                      }
+                  }
+                  invalidate()
+              }
+
+              private fun commit(k: Key) {
+                  when {
+                      k.code == K_SYM1 -> setPage(1)
+                      k.code == K_SYM2 -> setPage(2)
+                      k.code == K_ABC -> setPage(0)
+                      k.code == K_DEL || k.code == 0 -> {}
+                      k.code < 0 -> host?.onSpecial(k.code)
+                      k.code == K_SPACE -> host?.onSpecial(K_SPACE)
+                      else -> {
+                          val ch = k.code.toChar()
+                          host?.onChar(if (shift != 0 && page == 0 && ch.isLetter()) ch.uppercaseChar() else ch)
+                      }
+                  }
+              }
+          }
+          COVER_EOF
+          mkdir -p "$(dirname 'app/src/main/java/com/example/coverkeys/MainActivity.kt')"
+          cat > 'app/src/main/java/com/example/coverkeys/MainActivity.kt' <<'COVER_EOF'
+          package com.example.coverkeys
+
+          import android.app.Activity
+          import android.app.AlertDialog
+          import android.content.Intent
+          import android.graphics.Typeface
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.view.inputmethod.InputMethodManager
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.SeekBar
+          import android.widget.Switch
+          import android.widget.TextView
+
+          /** Setup steps, a test box, and every keyboard setting. Everything saves instantly. */
+          class MainActivity : Activity() {
+              private lateinit var col: LinearLayout
+              private lateinit var status: TextView
+              private val p get() = Cfg.sp(this)
+              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+              private val toolLabels = mapOf(
+                  "emoji" to "Emoji", "clip" to "Clipboard", "paste" to "Paste", "select" to "Select all",
+                  "copy" to "Copy", "onehand" to "One-handed mode", "theme" to "Switch theme", "settings" to "Settings",
+              )
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  col = LinearLayout(this)
+                  col.orientation = LinearLayout.VERTICAL
+                  col.setPadding(dp(20), dp(44), dp(20), dp(32))
+                  setContentView(ScrollView(this).apply { addView(col) })
+
+                  label("Cover Keys", 26f, true)
+                  label("A keyboard that wears the cover of the song playing in Blazify, with letters in the cover's main colour.", 15f)
+                  status = label("", 14f)
+                  button("1. Enable the keyboard") { startActivity(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS)) }
+                  button("2. Switch to Cover Keys") {
+                      (getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager).showInputMethodPicker()
+                  }
+                  button("3. Allow now-playing access (for the cover)") {
+                      try {
+                          startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                      } catch (e: Exception) {
+                          startActivity(Intent(Settings.ACTION_SETTINGS))
+                      }
+                  }
+                  label("If that switch is greyed out: Settings > Apps > Cover Keys > the three dots > Allow restricted settings.", 13f)
+                  val tryBox = EditText(this)
+                  tryBox.hint = "Tap here to try the keyboard"
+                  col.addView(tryBox)
+
+                  heading("Appearance")
+                  choice("theme", "Theme", listOf("cover", "light", "dark", "system"), "cover")
+                  seek("dim", "Cover dimming", 0, 80, 45, "%")
+                  seek("height", "Keyboard height", 70, 130, 100, "%")
+                  switchRow("numberRow", "Number row", false)
+                  choice("oneHanded", "One-handed mode", listOf("off", "left", "right"), "off")
+                  button("Choose toolbar buttons") { pickTools() }
+
+                  heading("Typing")
+                  switchRow("autocorrect", "Autocorrect", true)
+                  switchRow("predict", "Word suggestions and next-word prediction", true)
+                  switchRow("swipe", "Swipe typing", true)
+                  switchRow("autocap", "Auto-capitalise", true)
+                  switchRow("doubleSpace", "Double space types a full stop", true)
+                  button("Forget learned words") {
+                      p.edit().putLong("dictReset", System.currentTimeMillis()).apply()
+                      status.text = "Learned words cleared."
+                  }
+
+                  heading("Feedback")
+                  switchRow("haptic", "Vibrate on key press", true)
+                  switchRow("sound", "Sound on key press", false)
+
+                  heading("Gestures and tips")
+                  label(
+                      "Slide across the letters to swipe-type. Slide on the space bar to move the cursor. " +
+                          "Hold a top-row letter for its number. Hold space to switch keyboards. Hold the comma for these settings. " +
+                          "Tap the ⋯ button for the toolbar. Backspace right after an autocorrection undoes it.",
+                      14f,
+                  )
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  val access = Settings.Secure.getString(contentResolver, "enabled_notification_listeners")?.contains(packageName) == true
+                  val imm = getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager
+                  val enabled = imm.enabledInputMethodList.any { it.packageName == packageName }
+                  status.text = "Keyboard enabled: ${if (enabled) "yes" else "no"}   |   Now-playing access: ${if (access) "on" else "off"}"
+                  if (access) CoverTracker.start(this)
+              }
+
+              private fun label(s: String, size: Float, bold: Boolean = false): TextView {
+                  val v = TextView(this)
+                  v.text = s
+                  v.textSize = size
+                  if (bold) v.typeface = Typeface.DEFAULT_BOLD
+                  v.setPadding(0, dp(6), 0, dp(6))
+                  col.addView(v)
+                  return v
+              }
+
+              private fun heading(s: String) {
+                  val v = label(s, 18f, true)
+                  v.setPadding(0, dp(24), 0, dp(4))
+              }
+
+              private fun button(s: String, f: () -> Unit) {
+                  val b = Button(this)
+                  b.text = s
+                  b.setAllCaps(false)
+                  b.setOnClickListener { f() }
+                  col.addView(b)
+              }
+
+              private fun switchRow(key: String, s: String, def: Boolean) {
+                  val sw = Switch(this)
+                  sw.text = s
+                  sw.textSize = 15f
+                  sw.isChecked = p.getBoolean(key, def)
+                  sw.setPadding(0, dp(10), 0, dp(10))
+                  sw.setOnCheckedChangeListener { _, c -> p.edit().putBoolean(key, c).apply() }
+                  col.addView(sw)
+              }
+
+              private fun seek(key: String, s: String, min: Int, max: Int, def: Int, unit: String) {
+                  val cur = p.getInt(key, def).coerceIn(min, max)
+                  val cap = label("$s: $cur$unit", 15f)
+                  val bar = SeekBar(this)
+                  bar.max = max - min
+                  bar.progress = cur - min
+                  bar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                      override fun onProgressChanged(sb: SeekBar, progress: Int, fromUser: Boolean) {
+                          cap.text = "$s: ${progress + min}$unit"
+                          if (fromUser) p.edit().putInt(key, progress + min).apply()
+                      }
+
+                      override fun onStartTrackingTouch(sb: SeekBar) {}
+                      override fun onStopTrackingTouch(sb: SeekBar) {}
+                  })
+                  col.addView(bar)
+              }
+
+              private fun choice(key: String, s: String, options: List<String>, def: String) {
+                  val b = Button(this)
+                  b.setAllCaps(false)
+                  b.text = "$s: ${p.getString(key, def)}"
+                  b.setOnClickListener {
+                      AlertDialog.Builder(this).setTitle(s).setItems(options.toTypedArray()) { _, i ->
+                          p.edit().putString(key, options[i]).apply()
+                          b.text = "$s: ${options[i]}"
+                      }.show()
+                  }
+                  col.addView(b)
+              }
+
+              private fun pickTools() {
+                  val cur = (p.getString("toolbar", Cfg.ALL_TOOLS.joinToString(",")) ?: "").split(",")
+                  val checked = BooleanArray(Cfg.ALL_TOOLS.size) { Cfg.ALL_TOOLS[it] in cur }
+                  val labels = Cfg.ALL_TOOLS.map { toolLabels[it] ?: it }.toTypedArray()
+                  AlertDialog.Builder(this)
+                      .setTitle("Toolbar buttons")
+                      .setMultiChoiceItems(labels, checked) { _, i, c -> checked[i] = c }
+                      .setPositiveButton("Save") { _, _ ->
+                          val chosen = Cfg.ALL_TOOLS.filterIndexed { i, _ -> checked[i] }
+                          p.edit().putString("toolbar", chosen.joinToString(",")).apply()
+                      }
+                      .setNegativeButton("Cancel", null)
+                      .show()
+              }
+          }
+          COVER_EOF
+          mkdir -p "$(dirname 'app/src/main/java/com/example/coverkeys/Panels.kt')"
+          cat > 'app/src/main/java/com/example/coverkeys/Panels.kt' <<'COVER_EOF'
+          package com.example.coverkeys
+
+          import android.content.Context
+          import android.graphics.Color
+          import android.graphics.drawable.ColorDrawable
+          import android.graphics.drawable.GradientDrawable
+          import android.text.TextUtils
+          import android.view.Gravity
+          import android.view.View
+          import android.view.ViewGroup
+          import android.widget.AbsListView
+          import android.widget.BaseAdapter
+          import android.widget.GridView
+          import android.widget.HorizontalScrollView
+          import android.widget.LinearLayout
+          import android.widget.ListView
+          import android.widget.TextView
+          import org.json.JSONArray
+          import org.json.JSONObject
+
+          class ClipItem(val text: String, var pinned: Boolean)
+
+          class ClipStore(private val ctx: Context) {
+              val items = ArrayList<ClipItem>()
+
+              init {
+                  try {
+                      val a = JSONArray(Cfg.sp(ctx).getString("clips", "[]"))
+                      for (i in 0 until a.length()) {
+                          val o = a.getJSONObject(i)
+                          items.add(ClipItem(o.getString("t"), o.optBoolean("p")))
+                      }
+                  } catch (e: Exception) {
+                      // start empty
+                  }
+              }
+
+              fun save() {
+                  val a = JSONArray()
+                  for (c in items) a.put(JSONObject().put("t", c.text).put("p", c.pinned))
+                  Cfg.sp(ctx).edit().putString("clips", a.toString()).apply()
+              }
+
+              fun add(t: String) {
+                  val s = t.trim()
+                  if (s.isEmpty()) return
+                  val ex = items.indexOfFirst { it.text == s }
+                  if (ex >= 0) {
+                      val c = items.removeAt(ex)
+                      items.add(0, c)
+                  } else {
+                      items.add(0, ClipItem(s, false))
+                  }
+                  while (items.count { !it.pinned } > 40) items.removeAt(items.indexOfLast { !it.pinned })
+                  save()
+              }
+
+              fun view(): List<ClipItem> = items.filter { it.pinned } + items.filter { !it.pinned }
+
+              fun remove(c: ClipItem) {
+                  items.remove(c)
+                  save()
+              }
+
+              fun clearUnpinned() {
+                  items.removeAll { !it.pinned }
+                  save()
+              }
+          }
+
+          class EmojiPanel(private val ctx: Context, private val cb: Callback) : LinearLayout(ctx) {
+              interface Callback {
+                  fun onEmoji(s: String)
+                  fun onBack()
+                  fun onDelete()
+                  fun onSearchTap()
+              }
+
+              private val d = ctx.resources.displayMetrics.density
+              private val cats = listOf(
+                  "recent" to "🕘", "smileys" to "😀", "people" to "👋",
+                  "animals" to "🐶", "food" to "🍔", "activity" to "⚽",
+                  "travel" to "🚗", "objects" to "💡", "symbols" to "❤",
+              )
+              private val byCat = HashMap<String, ArrayList<String>>()
+              private val names = ArrayList<Pair<String, String>>()
+              private val recent = ArrayList<String>()
+              private val shown = ArrayList<String>()
+              private val grid = GridView(ctx)
+              private val searchView = TextView(ctx)
+              private val tabs = LinearLayout(ctx)
+              private val backBtn = TextView(ctx)
+              private val delBtn = TextView(ctx)
+              private var current = "smileys"
+              private var query = ""
+              private var fg = Color.WHITE
+
+              private val adapter = object : BaseAdapter() {
+                  override fun getCount() = shown.size
+                  override fun getItem(i: Int) = shown[i]
+                  override fun getItemId(i: Int) = i.toLong()
+                  override fun getView(i: Int, v: View?, p: ViewGroup?): View {
+                      val t = (v as? TextView) ?: TextView(ctx).apply {
+                          gravity = Gravity.CENTER
+                          textSize = 26f
+                          layoutParams = AbsListView.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, (46 * d).toInt())
+                      }
+                      t.text = shown[i]
+                      t.setTextColor(fg)
+                      return t
+                  }
+              }
+
+              init {
+                  orientation = LinearLayout.VERTICAL
+                  try {
+                      ctx.assets.open("emoji.txt").bufferedReader().useLines { lines ->
+                          for (line in lines) {
+                              val p = line.split("\t")
+                              if (p.size < 3) continue
+                              byCat.getOrPut(p[0]) { ArrayList() }.add(p[1])
+                              names.add(p[1] to p[2])
+                          }
+                      }
+                  } catch (e: Exception) {
+                      // no emoji list
+                  }
+                  recent.addAll((Cfg.sp(ctx).getString("recentEmoji", "") ?: "").split("\n").filter { it.isNotEmpty() })
+
+                  val top = LinearLayout(ctx)
+                  top.orientation = LinearLayout.HORIZONTAL
+                  top.gravity = Gravity.CENTER_VERTICAL
+                  backBtn.text = "ABC"
+                  backBtn.textSize = 15f
+                  backBtn.typeface = android.graphics.Typeface.DEFAULT_BOLD
+                  backBtn.gravity = Gravity.CENTER
+                  backBtn.setOnClickListener { cb.onBack() }
+                  searchView.textSize = 15f
+                  searchView.gravity = Gravity.CENTER_VERTICAL
+                  searchView.setPadding((14 * d).toInt(), 0, (14 * d).toInt(), 0)
+                  searchView.maxLines = 1
+                  searchView.setOnClickListener { cb.onSearchTap() }
+                  delBtn.text = "⌫"
+                  delBtn.textSize = 20f
+                  delBtn.gravity = Gravity.CENTER
+                  delBtn.setOnClickListener { cb.onDelete() }
+                  top.addView(backBtn, LinearLayout.LayoutParams((56 * d).toInt(), (40 * d).toInt()))
+                  val lpS = LinearLayout.LayoutParams(0, (36 * d).toInt(), 1f)
+                  lpS.setMargins(0, 0, (6 * d).toInt(), 0)
+                  top.addView(searchView, lpS)
+                  top.addView(delBtn, LinearLayout.LayoutParams((52 * d).toInt(), (40 * d).toInt()))
+                  addView(top, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, (46 * d).toInt()))
+
+                  tabs.orientation = LinearLayout.HORIZONTAL
+                  for ((name, glyph) in cats) {
+                      val t = TextView(ctx)
+                      t.text = glyph
+                      t.textSize = 20f
+                      t.gravity = Gravity.CENTER
+                      t.tag = name
+                      t.setOnClickListener {
+                          query = ""
+                          setQuery("")
+                          showCat(name)
+                      }
+                      tabs.addView(t, LinearLayout.LayoutParams((52 * d).toInt(), (40 * d).toInt()))
+                  }
+                  val hs = HorizontalScrollView(ctx)
+                  hs.isHorizontalScrollBarEnabled = false
+                  hs.addView(tabs)
+                  addView(hs, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, (42 * d).toInt()))
+
+                  grid.numColumns = GridView.AUTO_FIT
+                  grid.columnWidth = (46 * d).toInt()
+                  grid.stretchMode = GridView.STRETCH_COLUMN_WIDTH
+                  grid.selector = ColorDrawable(Color.TRANSPARENT)
+                  grid.adapter = adapter
+                  grid.setOnItemClickListener { _, _, pos, _ ->
+                      val e = shown.getOrNull(pos)
+                      if (e != null) {
+                          addRecent(e)
+                          cb.onEmoji(e)
+                      }
+                  }
+                  addView(grid, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+                  current = if (recent.isEmpty()) "smileys" else "recent"
+                  showCat(current)
+                  setQuery("")
+              }
+
+              private fun addRecent(e: String) {
+                  recent.remove(e)
+                  recent.add(0, e)
+                  while (recent.size > 30) recent.removeAt(recent.size - 1)
+                  Cfg.sp(ctx).edit().putString("recentEmoji", recent.joinToString("\n")).apply()
+              }
+
+              private fun showCat(c: String) {
+                  current = c
+                  shown.clear()
+                  if (c == "recent") shown.addAll(recent) else shown.addAll(byCat[c] ?: ArrayList())
+                  adapter.notifyDataSetChanged()
+                  grid.setSelection(0)
+                  for (i in 0 until tabs.childCount) tabs.getChildAt(i).alpha = if (tabs.getChildAt(i).tag == c) 1f else 0.45f
+              }
+
+              fun setQuery(q: String) {
+                  query = q.trim().lowercase()
+                  searchView.text = if (q.isEmpty()) "🔍  Search emoji" else "🔍  $q▏"
+                  if (query.isEmpty()) {
+                      showCat(current)
+                      return
+                  }
+                  val words = query.split(" ").filter { it.isNotEmpty() }
+                  shown.clear()
+                  for ((e, n) in names) if (words.all { n.contains(it) }) shown.add(e)
+                  if (shown.size > 200) shown.subList(200, shown.size).clear()
+                  adapter.notifyDataSetChanged()
+                  for (i in 0 until tabs.childCount) tabs.getChildAt(i).alpha = 0.45f
+              }
+
+              fun applyColors(color: Int) {
+                  fg = color
+                  backBtn.setTextColor(color)
+                  delBtn.setTextColor(color)
+                  searchView.setTextColor(color)
+                  val bg = GradientDrawable()
+                  bg.cornerRadius = 18 * d
+                  bg.setColor(Color.argb(45, Color.red(color), Color.green(color), Color.blue(color)))
+                  searchView.background = bg
+                  for (i in 0 until tabs.childCount) (tabs.getChildAt(i) as TextView).setTextColor(color)
+                  adapter.notifyDataSetChanged()
+              }
+          }
+
+          class ClipPanel(private val ctx: Context, private val store: ClipStore, private val cb: Callback) : LinearLayout(ctx) {
+              interface Callback {
+                  fun onPasteClip(text: String)
+                  fun onBack()
+              }
+
+              private val d = ctx.resources.displayMetrics.density
+              private val list = ListView(ctx)
+              private val empty = TextView(ctx)
+              private val title = TextView(ctx)
+              private val backBtn = TextView(ctx)
+              private val clearBtn = TextView(ctx)
+              private var fg = Color.WHITE
+              private var items: List<ClipItem> = emptyList()
+
+              private val adapter = object : BaseAdapter() {
+                  override fun getCount() = items.size
+                  override fun getItem(i: Int) = items[i]
+                  override fun getItemId(i: Int) = i.toLong()
+                  override fun getView(i: Int, v: View?, p: ViewGroup?): View {
+                      val c = items[i]
+                      val row = LinearLayout(ctx)
+                      row.orientation = LinearLayout.HORIZONTAL
+                      row.gravity = Gravity.CENTER_VERTICAL
+                      row.setPadding((14 * d).toInt(), (8 * d).toInt(), (6 * d).toInt(), (8 * d).toInt())
+                      val t = TextView(ctx)
+                      t.text = c.text
+                      t.textSize = 15f
+                      t.maxLines = 2
+                      t.ellipsize = TextUtils.TruncateAt.END
+                      t.setTextColor(fg)
+                      row.addView(t, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                      val pin = TextView(ctx)
+                      pin.text = if (c.pinned) "★" else "☆"
+                      pin.textSize = 20f
+                      pin.gravity = Gravity.CENTER
+                      pin.setTextColor(fg)
+                      pin.setOnClickListener {
+                          c.pinned = !c.pinned
+                          store.save()
+                          refresh()
+                      }
+                      row.addView(pin, LinearLayout.LayoutParams((44 * d).toInt(), (44 * d).toInt()))
+                      val del = TextView(ctx)
+                      del.text = "✕"
+                      del.textSize = 16f
+                      del.gravity = Gravity.CENTER
+                      del.setTextColor(fg)
+                      del.setOnClickListener {
+                          store.remove(c)
+                          refresh()
+                      }
+                      row.addView(del, LinearLayout.LayoutParams((44 * d).toInt(), (44 * d).toInt()))
+                      return row
+                  }
+              }
+
+              init {
+                  orientation = LinearLayout.VERTICAL
+                  val top = LinearLayout(ctx)
+                  top.orientation = LinearLayout.HORIZONTAL
+                  top.gravity = Gravity.CENTER_VERTICAL
+                  backBtn.text = "ABC"
+                  backBtn.textSize = 15f
+                  backBtn.typeface = android.graphics.Typeface.DEFAULT_BOLD
+                  backBtn.gravity = Gravity.CENTER
+                  backBtn.setOnClickListener { cb.onBack() }
+                  title.text = "Clipboard"
+                  title.textSize = 16f
+                  title.gravity = Gravity.CENTER
+                  clearBtn.text = "Clear"
+                  clearBtn.textSize = 14f
+                  clearBtn.gravity = Gravity.CENTER
+                  clearBtn.setOnClickListener {
+                      store.clearUnpinned()
+                      refresh()
+                  }
+                  top.addView(backBtn, LinearLayout.LayoutParams((60 * d).toInt(), (44 * d).toInt()))
+                  top.addView(title, LinearLayout.LayoutParams(0, (44 * d).toInt(), 1f))
+                  top.addView(clearBtn, LinearLayout.LayoutParams((60 * d).toInt(), (44 * d).toInt()))
+                  addView(top, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, (46 * d).toInt()))
+                  list.adapter = adapter
+                  list.divider = null
+                  list.setOnItemClickListener { _, _, pos, _ ->
+                      items.getOrNull(pos)?.let { cb.onPasteClip(it.text) }
+                  }
+                  empty.text = "Nothing copied yet.\nCopy some text and it will show up here.\nTap ☆ to pin an item so it stays."
+                  empty.textSize = 14f
+                  empty.gravity = Gravity.CENTER
+                  addView(list, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+                  addView(empty, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+                  refresh()
+              }
+
+              fun refresh() {
+                  items = store.view()
+                  adapter.notifyDataSetChanged()
+                  list.visibility = if (items.isEmpty()) View.GONE else View.VISIBLE
+                  empty.visibility = if (items.isEmpty()) View.VISIBLE else View.GONE
+              }
+
+              fun applyColors(color: Int) {
+                  fg = color
+                  backBtn.setTextColor(color)
+                  title.setTextColor(color)
+                  clearBtn.setTextColor(color)
+                  empty.setTextColor(color)
+                  adapter.notifyDataSetChanged()
+              }
+          }
+          COVER_EOF
+          mkdir -p "$(dirname 'app/src/main/res/values/strings.xml')"
+          cat > 'app/src/main/res/values/strings.xml' <<'COVER_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="app_name">Cover Keys</string>
+          </resources>
+          COVER_EOF
+          mkdir -p "$(dirname 'app/src/main/res/values/themes.xml')"
+          cat > 'app/src/main/res/values/themes.xml' <<'COVER_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <style name="AppTheme" parent="@android:style/Theme.Material.NoActionBar" />
+          </resources>
+          COVER_EOF
+          mkdir -p "$(dirname 'app/src/main/res/xml/method.xml')"
+          cat > 'app/src/main/res/xml/method.xml' <<'COVER_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <input-method xmlns:android="http://schemas.android.com/apk/res/android"
+              android:settingsActivity="com.example.coverkeys.MainActivity">
+              <subtype
+                  android:label="English"
+                  android:imeSubtypeLocale="en_US"
+                  android:imeSubtypeMode="keyboard" />
+          </input-method>
+          COVER_EOF
+          mkdir -p "$(dirname 'build.gradle.kts')"
+          cat > 'build.gradle.kts' <<'COVER_EOF'
+          plugins {
+              id("com.android.application") version "8.7.3" apply false
+              id("org.jetbrains.kotlin.android") version "2.0.21" apply false
+          }
+          COVER_EOF
+          mkdir -p "$(dirname 'gradle.properties')"
+          cat > 'gradle.properties' <<'COVER_EOF'
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=false
+          android.nonTransitiveRClass=true
+          kotlin.code.style=official
+          COVER_EOF
+          mkdir -p "$(dirname 'settings.g
